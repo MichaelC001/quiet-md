@@ -24,6 +24,7 @@ pub mod data_images;
 pub mod device;
 pub mod diagram;
 pub mod diff;
+mod lcs;
 pub mod disk;
 pub mod doc_stats;
 pub mod drop_later;
