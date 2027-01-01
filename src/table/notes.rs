@@ -59,10 +59,18 @@ pub(crate) struct OpenNote {
 
 /// Records or fields about to go, whose notes are asked about first.
 pub(crate) struct Ask {
+    table: TableId,
+    rev: u64,
     records: Vec<RecId>,
     fields: Vec<FieldId>,
     /// The notes that would go with them: id, title.
     notes: Vec<(String, String)>,
+}
+
+impl Ask {
+    fn matches(&self, table: TableId, rev: u64, records: &[RecId], fields: &[FieldId]) -> bool {
+        self.table == table && self.rev == rev && self.records == records && self.fields == fields
+    }
 }
 
 #[derive(Default)]
@@ -525,6 +533,10 @@ fn owned(v: &TableView, records: &[RecId], fields: &[FieldId], cx: &App) -> Vec<
             if let Some(n) = v.notes.index.get(&rel) && !out.iter().any(|o| o.0 == n.id) { out.push((n.id.clone(), title_of(n))); }
         }
     }
+    if !out.is_empty() {
+        let kept = referenced(&st.doc.base, v.table, &v.notes, records, fields);
+        out.retain(|(id, _)| !kept.contains(id));
+    }
     out
 }
 
@@ -549,7 +561,7 @@ pub(crate) fn remove_records(v: &mut TableView, ids: Vec<RecId>, window: &mut Wi
     refresh(v, cx);
     let notes = owned(v, &ids, &[], cx);
     if notes.is_empty() { return finish(v, ids, vec![], false, window, cx); }
-    v.notes.ask = Some(Ask { records: ids, fields: vec![], notes });
+    v.notes.ask = Some(Ask { table: v.table, rev: v.state.read(cx).doc.rev, records: ids, fields: vec![], notes });
     cx.notify();
 }
 
@@ -559,15 +571,20 @@ pub(crate) fn remove_fields(v: &mut TableView, ids: Vec<FieldId>, _: &mut Window
     if ids.is_empty() { return; }
     refresh(v, cx);
     let notes = owned(v, &[], &ids, cx);
-    v.notes.ask = Some(Ask { records: vec![], fields: ids, notes });
+    v.notes.ask = Some(Ask { table: v.table, rev: v.state.read(cx).doc.rev, records: vec![], fields: ids, notes });
     cx.notify();
 }
 
 /// Go ahead: the records or fields are deleted; with `notes`, their notes go to the 回收站 (undo brings both back).
 fn finish(v: &mut TableView, records: Vec<RecId>, fields: Vec<FieldId>, notes: bool, window: &mut Window, cx: &mut Context<TableView>) {
     let ask = v.notes.ask.take();
+    let state = v.state.read(cx);
+    let rev = state.doc.rev;
+    if state.read_only || ask.as_ref().is_some_and(|a| !a.matches(v.table, rev, &records, &fields)) {
+        cx.notify();
+        return
+    }
     if v.notes.open.as_ref().is_some_and(|o| records.contains(&o.cell.0) || fields.contains(&o.cell.1)) { close(v, cx); }
-    if notes && let Some(a) = &ask { trash(v, a.notes.iter().map(|n| n.0.clone()).collect(), cx); }
     let tid = v.table;
     if !records.is_empty() {
         if v.expanded.is_some_and(|r| records.contains(&r)) { v.expanded = None; }
@@ -578,6 +595,11 @@ fn finish(v: &mut TableView, records: Vec<RecId>, fields: Vec<FieldId>, notes: b
     if !fields.is_empty() {
         v.edit(cx, |d| d.remove_fields(tid, &fields));
         v.col_sel.clear();
+    }
+    if notes && let Some(a) = ask && v.state.read(cx).doc.rev != rev {
+        let kept = referenced(&v.state.read(cx).doc.base, tid, &v.notes, &[], &[]);
+        let ids: Vec<_> = a.notes.into_iter().map(|n| n.0).filter(|id| !kept.contains(id)).collect();
+        if !ids.is_empty() { trash(v, ids, cx); }
     }
     if !v.input.read(cx).is_focused(window) { window.focus(&v.focus, cx); }
     cx.notify();
@@ -610,13 +632,26 @@ fn target<'a>(n: &'a NotesUi, cell: CellId, rel: Option<&str>) -> Option<&'a Str
 /// The documents the table's 笔记 cells point at now, by id (`target`): asked before an undo or
 /// redo, for `after_history` to see what the step did.
 pub(crate) fn pointed(v: &TableView, cx: &App) -> HashSet<String> {
+    if v.notes.mine.is_empty() { return HashSet::new() }
+    referenced(&v.state.read(cx).doc.base, v.table, &v.notes, &[], &[])
+}
+
+// Count every surviving note cell in the file, including folded or filtered rows and other
+// tables. Only the active table has an id cache for notes renamed outside the grid.
+fn referenced(base: &Base, table: TableId, notes: &NotesUi, records: &[RecId], fields: &[FieldId]) -> HashSet<String> {
     let mut out = HashSet::new();
-    let Some(h) = v.notes.place.as_ref().filter(|_| !v.notes.mine.is_empty()) else { return out };
-    let Some(t) = v.state.read(cx).doc.base.table(v.table) else { return out };
-    for f in t.fields.iter().filter(|f| f.ty == FieldType::Note) {
-        for r in &t.records {
-            let Value::Text(href) = r.get(f.id) else { continue };
-            if let Some(id) = target(&v.notes, (r.id, f.id), field::note_rel(&h.rel, href).as_deref()) { out.insert(id.clone()); }
+    let Some(h) = &notes.place else { return out };
+    let removed: HashSet<_> = records.iter().copied().collect();
+    for t in &base.tables {
+        for f in t.fields.iter().filter(|f| f.ty == FieldType::Note && (t.id != table || !fields.contains(&f.id))) {
+            for r in &t.records {
+                if t.id == table && removed.contains(&r.id) { continue }
+                let Value::Text(href) = r.get(f.id) else { continue };
+                let rel = field::note_rel(&h.rel, href);
+                let id = if t.id == table { target(notes, (r.id, f.id), rel.as_deref()) }
+                    else { rel.as_ref().and_then(|s| notes.index.get(s)).map(|n| &n.id) };
+                if let Some(id) = id { out.insert(id.clone()); }
+            }
         }
     }
     out
@@ -715,6 +750,43 @@ mod tests {
 
     fn note(id: &str) -> NoteInfo { NoteInfo { id: id.into(), title: String::new(), empty: true } }
     fn set(ids: &[&str]) -> HashSet<String> { ids.iter().map(|s| s.to_string()).collect() }
+
+    #[core::prelude::v1::test]
+    fn stale_note_deletion_does_not_follow_a_changed_table_or_selection() {
+        let base = Base::blank_seeded(0, 503);
+        let t = &base.tables[0];
+        let ask = Ask { table: t.id, rev: 5, records: vec![t.records[0].id], fields: vec![], notes: vec![] };
+        assert!(ask.matches(t.id, 5, &ask.records, &[]));
+        assert!(!ask.matches(t.id, 6, &ask.records, &[]));
+        assert!(!ask.matches(t.id, 5, &[t.records[1].id], &[]));
+        assert!(!ask.matches(t.id, 5, &[], &[t.fields[0].id]));
+    }
+
+    #[core::prelude::v1::test]
+    fn deleting_a_row_or_field_keeps_notes_referenced_by_hidden_rows_and_other_tables() {
+        let mut base = Base::blank_seeded(0, 503);
+        let t = &mut base.tables[0];
+        let (tid, fid, first, second) = (t.id, t.fields[1].id, t.records[0].id, t.records[1].id);
+        t.fields[1].ty = FieldType::Note;
+        let value = Value::Text("Shared.xml".into());
+        t.records[0].set(fid, value.clone());
+        t.records[1].set(fid, value.clone());
+        let notes = NotesUi {
+            place: Some(Place { top: PathBuf::new(), key: String::new(), rel: "Tasks/Tasks.sqlite".into(),
+                table_parent: None, notes: "Tasks".into(), parent: None }),
+            index: Rc::new(HashMap::from([("Tasks/Shared.xml".into(), note("shared"))])),
+            ..Default::default()
+        };
+        assert_eq!(referenced(&base, tid, &notes, &[first], &[]), set(&["shared"]));
+        assert!(referenced(&base, tid, &notes, &[first, second], &[]).is_empty());
+        assert!(referenced(&base, tid, &notes, &[], &[fid]).is_empty());
+        let mut other = base.blank_table("Other", 0);
+        other.fields[1].ty = FieldType::Note;
+        other.records[0].set(other.fields[1].id, value);
+        base.tables.push(other);
+        assert_eq!(referenced(&base, tid, &notes, &[first, second], &[]), set(&["shared"]));
+        assert_eq!(referenced(&base, tid, &notes, &[], &[fid]), set(&["shared"]));
+    }
 
     /// A note this view made, then renamed in the sidebar: the cell still says the old path, and
     /// the note is known by its id all the same, so the undo of something else leaves it alone.
