@@ -734,6 +734,15 @@ pub(crate) fn clipboard_image_data(img: &gpui::Image) -> Result<(std::borrow::Co
     Ok((std::borrow::Cow::Borrowed(&img.bytes), ext))
 }
 
+pub(crate) fn picture_file_name(id: &str, ext: &str, name: Option<&str>) -> String {
+    let name: String = name.unwrap_or_default().chars().take(80).map(|c| {
+        if r#"/\:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }
+    }).collect();
+    let name = name.trim().trim_start_matches('.');
+    if name.is_empty() { return format!("{id}.{ext}") }
+    fdl_core::paths::asset_file_name(&format!("{}-{name}", &id[..8]), "", &format!(".{ext}"))
+}
+
 /// Checks picked or pasted image bytes and copies them into the top-level folder's `.assets/` (a
 /// 画板's pictures; a page's go where `Editor::files_dir` says, `store_image_in`); an image with a `name` (a picked or dropped file) is kept
 /// as `<8 hex>-<name>.<ext>`, so its name survives in the library and in the
@@ -761,9 +770,7 @@ pub(crate) fn store_image_in(assets: &Path, bytes: &[u8], ext: &str, name: Optio
         .and_then(|r| r.into_dimensions().ok())
         .ok_or(BAD_DIMS)?;
     let id = uuid::Uuid::new_v4().to_string();
-    let name: Option<String> = name.map(|n| n.chars().map(|c| if matches!(c, '/' | '\\' | ':') || c.is_control() { '_' } else { c }).take(80).collect::<String>())
-        .map(|n| n.trim().trim_start_matches('.').to_string()).filter(|n| !n.is_empty());
-    let file = match name { Some(n) => format!("{}-{n}.{ext}", &id[..8]), None => format!("{id}.{ext}") };
+    let file = picture_file_name(&id, &ext, name);
     let _ = fdl_core::vfs::create_dir_all(assets);
     let path = assets.join(file);
     fdl_core::vfs::write(&path, bytes).map_err(|_| BAD_DIMS)?;
@@ -821,4 +828,19 @@ pub(crate) fn svg_size(bytes: &[u8]) -> Option<(f32, f32)> {
     let opt = resvg::usvg::Options::default();
     let s = resvg::usvg::Tree::from_data(bytes, &opt).ok()?.size();
     (s.width() >= 1. && s.height() >= 1.).then(|| (s.width(), s.height()))
+}
+
+#[cfg(test)]
+mod picture_name_tests {
+    use super::picture_file_name;
+
+    #[test]
+    fn named_pictures_fit_after_prefixing_and_keep_the_extension() {
+        let id = "12345678-1234-1234-1234-123456789012";
+        assert_eq!(picture_file_name(id, "jpg", None), format!("{id}.jpg"));
+        assert_eq!(picture_file_name(id, "svg", Some("图:1?|*")), "12345678-图_1___.svg");
+        assert_eq!(picture_file_name(id, "png", Some("路径")), "12345678-路径.png");
+        let long = picture_file_name(id, "png", Some(&"📸".repeat(62)));
+        assert_eq!(long, format!("12345678-{}.png", "📸".repeat(60)));
+    }
 }

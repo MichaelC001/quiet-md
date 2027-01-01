@@ -76,8 +76,15 @@ pub fn image_path_in(root: &Path, src: &str) -> Option<PathBuf> {
 /// `.assets/` in the move to real folders (#213), or the library itself was
 /// moved. The same file in this library's images folder, when it is there.
 pub fn moved_asset(root: &Path, p: &Path) -> Option<PathBuf> {
-    if p.fs_exists() { return None; }
-    in_assets(root, &p.to_string_lossy())
+    moved_asset_with(root, p, |path| path.fs_exists())
+}
+
+fn moved_asset_with(root: &Path, p: &Path, exists: impl FnOnce(&Path) -> bool) -> Option<PathBuf> {
+    // Called before the editor's image cache, even while typing. Only the old
+    // shared layouts below can relocate a path, never e.g. note.assets/x.png.
+    let written = p.to_string_lossy();
+    if !crate::paths::parts(&written).any(|part| matches!(part, "assets" | ASSETS)) || exists(p) { return None }
+    in_assets(root, &written)
 }
 
 /// The file an absolute path `written` names (this system's or another's: either
@@ -175,3 +182,17 @@ pub fn gitignore(existing: &str) -> String {
 /// files named by title, internal data in `.quiet/`. 5: what the files
 /// cannot say split by device, `.quiet/meta/<device id>.json` (`meta.rs`).
 pub const FORMAT: u32 = 6;
+
+#[cfg(test)]
+#[test]
+fn ordinary_image_paths_skip_disk_probes_before_the_image_cache() {
+    let root = Path::new("library");
+    for path in ["library/note.assets/p.png", r"g:\drive\pictures\p.png", "library/myassets/p.png"] {
+        assert!(moved_asset_with(root, Path::new(path), |_| panic!("unexpected probe for {path}")).is_none());
+    }
+    for path in ["library/.assets/p.png", r"g:\drive\assets\p.png"] {
+        let mut checked = false;
+        assert!(moved_asset_with(root, Path::new(path), |_| { checked = true; true }).is_none());
+        assert!(checked);
+    }
+}

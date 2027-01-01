@@ -327,7 +327,7 @@ impl Incoming {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn push_args(&self, args: Vec<String>) {
-        let (links, paths): (Vec<String>, Vec<String>) = args.into_iter().partition(|a| is_link(a) || a.starts_with("file://"));
+        let (links, paths): (Vec<String>, Vec<String>) = args.into_iter().partition(|a| is_link(a) || a.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://")));
         let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).filter(|p| (opens_in_place(p) && p.fs_is_file()) || p.fs_is_dir()).collect();
         let any = !paths.is_empty();
         self.push_urls(links);
@@ -348,7 +348,9 @@ impl Incoming {
         // `deliver` hands over what a copy sent (often nothing) on each pass: only news wakes it.
         if urls.is_empty() { return }
         let (links, files): (Vec<String>, Vec<String>) = urls.into_iter().partition(|u| is_link(u) || crate::home_shortcuts::is_shortcut(u));
-        let paths = files.iter().filter_map(|u| u.strip_prefix("file://")).map(|p| PathBuf::from(fdl_core::paths::percent_decode(p.trim_end_matches('/'))));
+        // Use the same drive, localhost and percent decoding rules as links in notes.
+        let paths = files.iter().filter(|u| u.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://")))
+            .filter_map(|u| crate::external_link::local_path(u));
         let mut q = self.0.borrow_mut();
         let paths: Vec<PathBuf> = paths.filter(|p| opens_in_place(p) || p.fs_is_dir()).collect();
         if !paths.is_empty() || !links.is_empty() { BEHIND.set(paths.is_empty() && links.iter().all(|l| fdl_core::app_url::background(l))); }
@@ -454,4 +456,18 @@ fn main_opener(here: AnyWindowHandle, cx: &mut App) -> Option<crate::quick_note:
     let stack = cx.window_stack().unwrap_or_else(|| cx.windows());
     std::iter::once(here).chain(stack).filter_map(|w| crate::app::Win::of(w, cx)).collect::<Vec<_>>().into_iter()
         .find_map(|h| h.update(cx, |w, window, _| w.opener(window)).ok().flatten())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod file_handoff_tests {
+    use super::{Incoming, PathBuf};
+
+    #[test]
+    fn incoming_file_urls_decode_once_and_drop_only_url_suffixes() {
+        let incoming = Incoming::default();
+        incoming.push_args(vec!["FILE://LOCALHOST/目录/行程%20%231%2520.md?revision=1#正文".into()]);
+        assert_eq!(incoming.0.borrow().0, [PathBuf::from("/目录/行程 #1%20.md")]);
+        incoming.push_urls(vec!["file:///C:/work/note%20%282%29.md".into()]);
+        assert_eq!(incoming.0.borrow().0[1], PathBuf::from("C:/work/note (2).md"));
+    }
 }
